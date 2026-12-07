@@ -1,0 +1,1730 @@
+--[[
+	COYOTE MODS — Advanced Testing System  (VERSÃO EM ARQUIVO ÚNICO)
+
+	Como usar:
+	  1. No Roblox Studio, crie um LocalScript em
+	     StarterPlayer > StarterPlayerScripts
+	  2. Cole TODO este conteúdo e aperte Play.
+	  3. RightControl mostra/oculta a janela.
+
+	Seções (use Ctrl+F para navegar):
+	  [1] Config   [2] Theme   [3] Maid   [4] TestTargets   [5] ESP
+	  [6] AimDemo  [7] Components   [8] UI   [9] Main
+
+	Segurança: roda apenas no Studio, só enxerga alvos de teste com a tag
+	"CoyoteTestTarget", ignora jogadores reais e a mira nunca move a câmera.
+]]
+
+
+----------------------------------------------------------------------
+-- [1] Config
+----------------------------------------------------------------------
+local Config = (function()
+	--[[
+		Config.lua
+		Configurações centrais do COYOTE MODS.
+		A interface altera estes valores em tempo real; os módulos ESP e AimDemo
+		leem diretamente destas tabelas (nenhuma cópia é feita).
+	]]
+
+	local Config = {
+		Name = "COYOTE MODS",
+		Subtitle = "Advanced Testing System",
+
+		-- Asset da logo (ex.: "rbxassetid://123456789"). Vazio = usa uma estrela ★.
+		-- Faça upload do emblema no Creator Hub e cole o ID aqui.
+		LogoImage = "",
+
+		-- SEGURANÇA: quando true, o sistema só roda dentro do Roblox Studio.
+		-- Em servidores publicados ele se desativa sozinho.
+		StudioOnly = true,
+
+		-- Tecla para mostrar/ocultar a janela.
+		ToggleKey = Enum.KeyCode.RightControl,
+
+		-- Tag (CollectionService) que marca um Model como "alvo de teste".
+		-- Apenas Models com esta tag são vistos pelo ESP e pela demo de mira.
+		TargetTag = "CoyoteTestTarget",
+
+		ESP = {
+			Enabled = false,
+			ShowBox = true,
+			ShowName = true,
+			ShowDistance = true,
+			MaxDistance = 500, -- studs
+			UpdateRate = 10, -- atualizações por segundo (baixo = menos CPU)
+			NPCColor = Color3.fromRGB(255, 170, 50), -- laranja
+			TestPlayerColor = Color3.fromRGB(80, 200, 255), -- azul claro
+		},
+
+		Aim = {
+			Enabled = false,
+			FOV = 30, -- ângulo total do cone de seleção, em graus
+			MaxDistance = 300, -- studs
+			ShowFOVCircle = true,
+			RequireLineOfSight = true, -- ignora alvos atrás de paredes
+			UpdateRate = 30, -- atualizações por segundo
+			IndicatorColor = Color3.fromRGB(200, 32, 32),
+		},
+	}
+
+	return Config
+end)()
+
+
+----------------------------------------------------------------------
+-- [2] Theme
+----------------------------------------------------------------------
+local Theme = (function()
+	--[[
+		Theme.lua
+		Paleta e estilos do tema "Velho Oeste": fundo escuro, vermelho e cinza.
+	]]
+
+	return {
+		Background = Color3.fromRGB(16, 16, 18),
+		Header = Color3.fromRGB(24, 22, 22),
+		Sidebar = Color3.fromRGB(21, 21, 24),
+		Panel = Color3.fromRGB(30, 30, 34),
+		PanelHover = Color3.fromRGB(42, 42, 48),
+		Stroke = Color3.fromRGB(58, 58, 64),
+
+		Accent = Color3.fromRGB(200, 32, 32), -- vermelho "recompensa"
+		AccentDark = Color3.fromRGB(120, 18, 18),
+
+		Text = Color3.fromRGB(235, 230, 224), -- tom de pergaminho
+		TextDim = Color3.fromRGB(150, 150, 156),
+
+		TitleFont = Enum.Font.Antique, -- fonte de aparência antiga
+		BodyFont = Enum.Font.GothamMedium,
+		BoldFont = Enum.Font.GothamBold,
+
+		Corner = UDim.new(0, 6),
+
+		TweenFast = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		TweenMed = TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+		TweenPop = TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+	}
+end)()
+
+
+----------------------------------------------------------------------
+-- [3] Maid
+----------------------------------------------------------------------
+local Maid = (function()
+	--[[
+		Maid.lua
+		Utilitário de limpeza: guarda conexões, instâncias e funções
+		e as destrói/desconecta todas de uma vez com :Clean().
+		Evita vazamento de memória e processamento "fantasma".
+	]]
+
+	local Maid = {}
+	Maid.__index = Maid
+
+	function Maid.new()
+		return setmetatable({ _tasks = {} }, Maid)
+	end
+
+	-- Registra algo para ser limpo depois. Retorna o próprio item.
+	function Maid:Give(item)
+		table.insert(self._tasks, item)
+		return item
+	end
+
+	-- Limpa tudo que foi registrado.
+	function Maid:Clean()
+		local tasks = self._tasks
+		self._tasks = {}
+		for _, item in ipairs(tasks) do
+			local kind = typeof(item)
+			if kind == "RBXScriptConnection" then
+				item:Disconnect()
+			elseif kind == "Instance" then
+				item:Destroy()
+			elseif kind == "function" then
+				item()
+			elseif kind == "table" and item.Destroy then
+				item:Destroy()
+			end
+		end
+	end
+
+	Maid.Destroy = Maid.Clean
+
+	return Maid
+end)()
+
+
+----------------------------------------------------------------------
+-- [4] TestTargets
+----------------------------------------------------------------------
+local TestTargets = (function()
+	--[[
+		TestTargets.lua
+		Registro de ALVOS DE TESTE. É a única fonte de alvos para o ESP e para a
+		demonstração de mira.
+
+		Regras de segurança do projeto:
+		  * Só entram no registro Models marcados com a tag Config.TargetTag.
+		  * Personagens de jogadores reais são REJEITADOS (Players:GetPlayerFromCharacter).
+		  * Nenhum módulo deste sistema percorre Players:GetPlayers().
+
+		Você pode:
+		  - usar o botão "Spawnar" da aba TESTES (cria bonecos locais, só no seu cliente);
+		  - ou marcar seus próprios NPCs/bonecos com a tag, via CollectionService ou
+		    pela aba Tags do Studio. Atributos opcionais no Model:
+		        TargetType   = "NPC" | "TestPlayer"
+		        DisplayName  = "texto exibido"
+	]]
+
+	local Players = game:GetService("Players")
+	local CollectionService = game:GetService("CollectionService")
+	local RunService = game:GetService("RunService")
+
+
+	local TestTargets = {}
+	TestTargets.__index = TestTargets
+
+	-- Monta um boneco simples com chapéu de cowboy. Tudo ancorado (sem física).
+	local function buildDummy(kind: string, name: string): Model
+		local model = Instance.new("Model")
+		model.Name = name
+
+		local bodyColor = kind == "NPC" and Color3.fromRGB(110, 70, 40) or Color3.fromRGB(70, 70, 82)
+
+		local function part(partName: string, size: Vector3, offsetY: number, color: Color3, shape: Enum.PartType?)
+			local p = Instance.new("Part")
+			p.Name = partName
+			p.Size = size
+			p.Position = Vector3.new(0, offsetY, 0)
+			p.Color = color
+			p.Material = Enum.Material.SmoothPlastic
+			p.Anchored = true
+			p.CanCollide = false
+			p.CanQuery = true
+			if shape then
+				p.Shape = shape
+			end
+			p.Parent = model
+			return p
+		end
+
+		local root = part("HumanoidRootPart", Vector3.new(2, 2, 1), 0, bodyColor)
+		part("Legs", Vector3.new(2, 2, 1), -2, Color3.fromRGB(45, 45, 52))
+		part("Head", Vector3.new(1.3, 1.3, 1.3), 1.65, Color3.fromRGB(226, 190, 150), Enum.PartType.Ball)
+		part("HatBrim", Vector3.new(2.6, 0.15, 2.6), 2.25, Color3.fromRGB(70, 44, 26))
+		part("HatCrown", Vector3.new(1.4, 0.8, 1.4), 2.7, Color3.fromRGB(70, 44, 26))
+
+		model.PrimaryPart = root
+		return model
+	end
+
+	function TestTargets.new(config)
+		local self = setmetatable({}, TestTargets)
+		self.tag = config.TargetTag
+		self.infos = {} -- [Model] = info
+		self.patrols = {} -- bonecos spawnados que se movimentam
+		self.folder = nil
+		self.nameCounter = 0
+		self.maid = Maid.new()
+
+		-- Eventos leves: disparam apenas o Model (info é obtida por GetInfo).
+		self.Added = self.maid:Give(Instance.new("BindableEvent"))
+		self.Removed = self.maid:Give(Instance.new("BindableEvent"))
+
+		for _, inst in ipairs(CollectionService:GetTagged(self.tag)) do
+			self:_register(inst)
+		end
+		self.maid:Give(CollectionService:GetInstanceAddedSignal(self.tag):Connect(function(inst)
+			self:_register(inst)
+		end))
+		self.maid:Give(CollectionService:GetInstanceRemovedSignal(self.tag):Connect(function(inst)
+			self:_unregister(inst)
+		end))
+
+		-- Movimento simples de patrulha. Sai cedo se não há bonecos spawnados.
+		self.maid:Give(RunService.Heartbeat:Connect(function()
+			local patrols = self.patrols
+			if #patrols == 0 then
+				return
+			end
+			local t = os.clock()
+			for i = #patrols, 1, -1 do
+				local p = patrols[i]
+				if not p.model.Parent then
+					table.remove(patrols, i)
+				else
+					local dx = math.sin(t * p.speed + p.phase) * p.amplitude
+					p.model:PivotTo(p.origin * CFrame.new(dx, 0, 0))
+				end
+			end
+		end))
+
+		return self
+	end
+
+	-- Registra um Model como alvo (se for válido).
+	function TestTargets:_register(model: Instance)
+		if not model:IsA("Model") or self.infos[model] then
+			return
+		end
+
+		-- Nunca aceitar personagens de jogadores reais.
+		if Players:GetPlayerFromCharacter(model) then
+			warn("[COYOTE MODS] Personagem de jogador real ignorado: " .. model.Name)
+			return
+		end
+
+		task.spawn(function()
+			local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:WaitForChild("HumanoidRootPart", 5)
+			if not root or not root:IsA("BasePart") or self.infos[model] or not model:IsDescendantOf(workspace) then
+				return
+			end
+
+			local info = {
+				Model = model,
+				Root = root,
+				Head = model:FindFirstChild("Head"),
+				Type = model:GetAttribute("TargetType") == "TestPlayer" and "TestPlayer" or "NPC",
+				Name = tostring(model:GetAttribute("DisplayName") or model.Name),
+			}
+			-- Se o Model sair do Workspace, remove automaticamente.
+			info.conn = model.AncestryChanged:Connect(function()
+				if not model:IsDescendantOf(workspace) then
+					self:_unregister(model)
+				end
+			end)
+
+			self.infos[model] = info
+			self.Added:Fire(model)
+		end)
+	end
+
+	function TestTargets:_unregister(model: Instance)
+		local info = self.infos[model]
+		if not info then
+			return
+		end
+		info.conn:Disconnect()
+		self.infos[model] = nil
+		self.Removed:Fire(model)
+	end
+
+	-- Dicionário [Model] = info. Somente leitura (por convenção).
+	function TestTargets:Infos()
+		return self.infos
+	end
+
+	function TestTargets:GetInfo(model: Instance)
+		return self.infos[model]
+	end
+
+	function TestTargets:Count(): number
+		local n = 0
+		for _ in pairs(self.infos) do
+			n += 1
+		end
+		return n
+	end
+
+	-- Cria bonecos de teste locais ao redor do jogador. kind = "NPC" | "TestPlayer".
+	function TestTargets:SpawnDummies(kind: string, amount: number)
+		if not self.folder then
+			local folder = Instance.new("Folder")
+			folder.Name = "CoyoteTestTargets"
+			folder.Parent = workspace
+			self.folder = folder
+		end
+
+		local character = Players.LocalPlayer.Character
+		local hrp = character and character:FindFirstChild("HumanoidRootPart")
+		local base = hrp and hrp.Position or Vector3.new(0, 5, 0)
+
+		local ignore = { self.folder }
+		if character then
+			table.insert(ignore, character)
+		end
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = ignore
+
+		for _ = 1, amount do
+			self.nameCounter += 1
+			local isNPC = kind == "NPC"
+			local name = (isNPC and "NPC Bandido " or "Jogador Teste ") .. self.nameCounter
+
+			local angle = math.random() * math.pi * 2
+			local radius = math.random(25, 70)
+			local pos = base + Vector3.new(math.cos(angle) * radius, 0, math.sin(angle) * radius)
+
+			-- Ajusta a altura para o chão (raycast para baixo).
+			local hit = workspace:Raycast(pos + Vector3.new(0, 100, 0), Vector3.new(0, -300, 0), params)
+			local y = hit and (hit.Position.Y + 3) or base.Y
+
+			local model = buildDummy(kind, name)
+			model:SetAttribute("TargetType", kind)
+			model:SetAttribute("DisplayName", name)
+			model:PivotTo(CFrame.new(pos.X, y, pos.Z))
+			model.Parent = self.folder
+			CollectionService:AddTag(model, self.tag)
+
+			table.insert(self.patrols, {
+				model = model,
+				origin = model:GetPivot(),
+				speed = 0.4 + math.random() * 0.5,
+				amplitude = 6 + math.random() * 10,
+				phase = math.random() * math.pi * 2,
+			})
+		end
+	end
+
+	-- Remove todos os bonecos criados por SpawnDummies.
+	function TestTargets:ClearSpawned()
+		table.clear(self.patrols)
+		if self.folder then
+			for _, child in ipairs(self.folder:GetChildren()) do
+				child:Destroy()
+			end
+		end
+	end
+
+	function TestTargets:Destroy()
+		self:ClearSpawned()
+		if self.folder then
+			self.folder:Destroy()
+			self.folder = nil
+		end
+		for model in pairs(self.infos) do
+			self:_unregister(model)
+		end
+		self.maid:Clean()
+	end
+
+	return TestTargets
+end)()
+
+
+----------------------------------------------------------------------
+-- [5] ESP
+----------------------------------------------------------------------
+local ESP = (function()
+	--[[
+		ESP.lua
+		Visualização (ESP) de ALVOS DE TESTE: caixa, nome e distância em studs.
+
+		  * Só enxerga o que está no registro TestTargets (nunca jogadores reais).
+		  * Cor diferente para NPC e Jogador de Teste (ver Config.ESP).
+		  * Otimização:
+		      - só consome CPU enquanto está ATIVADO (conexão criada/destruída);
+		      - atualiza a taxa configurável (UpdateRate), não todo frame;
+		      - só reescreve o texto quando o valor realmente muda;
+		      - usa instâncias nativas (SelectionBox/BillboardGui), sem desenhar por frame.
+	]]
+
+	local Players = game:GetService("Players")
+	local RunService = game:GetService("RunService")
+
+
+	local ESP = {}
+	ESP.__index = ESP
+
+	-- Escapa caracteres especiais para RichText.
+	local function escapeRich(s: string): string
+		return (s:gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+	end
+
+	function ESP.new(config, targets)
+		local self = setmetatable({}, ESP)
+		self.cfg = config.ESP
+		self.targets = targets
+		self.entries = {} -- [Model] = { box, bb, label, info, color, key }
+		self.running = false
+		self.accum = 0
+		self.maid = Maid.new()
+		self.runMaid = Maid.new() -- conexões que só existem com o ESP ligado
+
+		-- Camada de GUI onde ficam as caixas e os textos.
+		local layer = Instance.new("ScreenGui")
+		layer.Name = "CoyoteESPLayer"
+		layer.ResetOnSpawn = false
+		layer.DisplayOrder = 1
+		layer.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+		self.layer = self.maid:Give(layer)
+
+		return self
+	end
+
+	-- Cria os elementos visuais de um alvo.
+	function ESP:_createEntry(model)
+		if self.entries[model] then
+			return
+		end
+		local info = self.targets:GetInfo(model)
+		if not info then
+			return
+		end
+
+		local box = Instance.new("SelectionBox")
+		box.Adornee = model
+		box.LineThickness = 0.04
+		box.SurfaceTransparency = 0.88
+		box.Parent = self.layer
+
+		local bb = Instance.new("BillboardGui")
+		bb.Adornee = info.Head or info.Root
+		bb.AlwaysOnTop = true
+		bb.Size = UDim2.fromOffset(200, 36)
+		bb.StudsOffsetWorldSpace = Vector3.new(0, 2.4, 0)
+		bb.Parent = self.layer
+
+		local label = Instance.new("TextLabel")
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.fromScale(1, 1)
+		label.Font = Enum.Font.GothamBold
+		label.TextSize = 14
+		label.RichText = true
+		label.TextStrokeTransparency = 0.4
+		label.TextYAlignment = Enum.TextYAlignment.Bottom
+		label.Text = ""
+		label.Parent = bb
+
+		self.entries[model] = { box = box, bb = bb, label = label, info = info, color = nil, key = "" }
+	end
+
+	function ESP:_removeEntry(model)
+		local e = self.entries[model]
+		if not e then
+			return
+		end
+		e.box:Destroy()
+		e.bb:Destroy()
+		self.entries[model] = nil
+	end
+
+	-- Atualização periódica (limitada por UpdateRate).
+	function ESP:_onHeartbeat(dt: number)
+		self.accum += dt
+		if self.accum < 1 / math.max(self.cfg.UpdateRate, 1) then
+			return
+		end
+		self.accum = 0
+
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		local camPos = cam.CFrame.Position
+		local cfg = self.cfg
+
+		for _, e in pairs(self.entries) do
+			local info = e.info
+			local dist = (info.Root.Position - camPos).Magnitude
+			local visible = dist <= cfg.MaxDistance
+
+			e.box.Visible = visible and cfg.ShowBox
+			e.bb.Enabled = visible and (cfg.ShowName or cfg.ShowDistance)
+
+			if visible then
+				-- Cor por tipo (só altera se mudou).
+				local color = info.Type == "TestPlayer" and cfg.TestPlayerColor or cfg.NPCColor
+				if e.color ~= color then
+					e.color = color
+					e.box.Color3 = color
+					e.box.SurfaceColor3 = color
+					e.label.TextColor3 = color
+				end
+
+				-- Texto (só reescreve se algo mudou).
+				local studs = math.floor(dist + 0.5)
+				local key = (cfg.ShowName and "N" or "n") .. (cfg.ShowDistance and "D" or "d") .. studs
+				if key ~= e.key then
+					e.key = key
+					local text = ""
+					if cfg.ShowName then
+						text = escapeRich(info.Name)
+					end
+					if cfg.ShowDistance then
+						local d = string.format('<font color="rgb(180,180,186)">[%d studs]</font>', studs)
+						text = text == "" and d or (text .. "\n" .. d)
+					end
+					e.label.Text = text
+				end
+			end
+		end
+	end
+
+	-- Liga/desliga o ESP.
+	function ESP:SetEnabled(enabled: boolean)
+		enabled = enabled and true or false
+		self.cfg.Enabled = enabled
+		if enabled == self.running then
+			return
+		end
+		self.running = enabled
+
+		if enabled then
+			for model in pairs(self.targets:Infos()) do
+				self:_createEntry(model)
+			end
+			self.runMaid:Give(self.targets.Added.Event:Connect(function(model)
+				self:_createEntry(model)
+			end))
+			self.runMaid:Give(self.targets.Removed.Event:Connect(function(model)
+				self:_removeEntry(model)
+			end))
+			self.accum = math.huge -- força uma atualização imediata
+			self.runMaid:Give(RunService.Heartbeat:Connect(function(dt)
+				self:_onHeartbeat(dt)
+			end))
+		else
+			self.runMaid:Clean()
+			for model in pairs(self.entries) do
+				self:_removeEntry(model)
+			end
+		end
+	end
+
+	function ESP:Destroy()
+		self:SetEnabled(false)
+		self.maid:Clean()
+	end
+
+	return ESP
+end)()
+
+
+----------------------------------------------------------------------
+-- [6] AimDemo
+----------------------------------------------------------------------
+local AimDemo = (function()
+	--[[
+		AimDemo.lua
+		DEMONSTRAÇÃO de seleção de alvo (somente visual) sobre ALVOS DE TESTE.
+
+		O que faz:
+		  * Escolhe, entre os alvos de teste, o que está mais próximo do centro da
+		    tela dentro de um cone (FOV configurável) e marca com um indicador.
+		  * Mostra o círculo de FOV e o nome/distância do alvo selecionado.
+
+		O que NÃO faz (de propósito):
+		  * NÃO move a câmera, o mouse ou o personagem. É só um indicador visual.
+		  * NÃO enxerga jogadores reais: só lê o registro TestTargets, que rejeita
+		    personagens de jogadores e nunca chama Players:GetPlayers().
+		  * Por isso não interfere na mira de ninguém em servidores públicos.
+
+		Otimização: só roda enquanto ativado, em taxa limitada (UpdateRate),
+		sem alocar tabelas a cada ciclo; o raycast de linha de visão só é feito
+		para candidatos melhores que o atual.
+	]]
+
+	local Players = game:GetService("Players")
+	local RunService = game:GetService("RunService")
+	local TweenService = game:GetService("TweenService")
+
+
+	local AimDemo = {}
+	AimDemo.__index = AimDemo
+
+	local function make(class: string, props, parent)
+		local inst = Instance.new(class)
+		for k, v in pairs(props) do
+			inst[k] = v
+		end
+		inst.Parent = parent
+		return inst
+	end
+
+	function AimDemo.new(config, targets)
+		local self = setmetatable({}, AimDemo)
+		self.cfg = config.Aim
+		self.targets = targets
+		self.running = false
+		self.accum = 0
+		self.currentModel = nil
+		self.smoothPos = nil
+		self.lastCharacter = nil
+		self.maid = Maid.new()
+		self.runMaid = Maid.new()
+
+		-- Evento: Fire(nomeDoAlvo | nil) quando o alvo selecionado muda.
+		self.TargetChanged = self.maid:Give(Instance.new("BindableEvent"))
+
+		self.rayParams = RaycastParams.new()
+		self.rayParams.FilterType = Enum.RaycastFilterType.Exclude
+
+		-- Camada de GUI (indicador + círculo de FOV).
+		local layer = make("ScreenGui", {
+			Name = "CoyoteAimLayer",
+			ResetOnSpawn = false,
+			IgnoreGuiInset = true, -- coordenadas de tela = coordenadas de viewport
+			DisplayOrder = 2,
+		}, Players.LocalPlayer:WaitForChild("PlayerGui"))
+		self.layer = self.maid:Give(layer)
+
+		self.circle = make("Frame", {
+			Name = "FOVCircle",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			BackgroundTransparency = 1,
+			Visible = false,
+		}, layer)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, self.circle)
+		make("UIStroke", { Color = Theme.Accent, Thickness = 1.5, Transparency = 0.35 }, self.circle)
+
+		self.indicator = make("Frame", {
+			Name = "TargetIndicator",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Size = UDim2.fromOffset(46, 46),
+			BackgroundTransparency = 1,
+			Visible = false,
+		}, layer)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, self.indicator)
+		self.ring = make("UIStroke", { Color = self.cfg.IndicatorColor, Thickness = 2.5 }, self.indicator)
+		make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(6, 6),
+			BackgroundColor3 = self.cfg.IndicatorColor,
+			BorderSizePixel = 0,
+		}, self.indicator)
+		self.label = make("TextLabel", {
+			AnchorPoint = Vector2.new(0.5, 0),
+			Position = UDim2.new(0.5, 0, 1, 6),
+			Size = UDim2.fromOffset(220, 16),
+			BackgroundTransparency = 1,
+			Font = Theme.BoldFont,
+			TextSize = 13,
+			TextColor3 = Theme.Text,
+			TextStrokeTransparency = 0.4,
+			Text = "",
+		}, self.indicator)
+
+		-- Pulso suave do anel (tween em loop, custo desprezível).
+		self.pulse = TweenService:Create(
+			self.ring,
+			TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true),
+			{ Transparency = 0.6 }
+		)
+
+		return self
+	end
+
+	-- Há linha de visão entre a câmera e o alvo?
+	function AimDemo:_hasLineOfSight(camPos: Vector3, info): boolean
+		local result = workspace:Raycast(camPos, info.Root.Position - camPos, self.rayParams)
+		return result == nil or result.Instance:IsDescendantOf(info.Model)
+	end
+
+	function AimDemo:_setCurrent(info)
+		local model = info and info.Model or nil
+		if model == self.currentModel then
+			return
+		end
+		self.currentModel = model
+		self.TargetChanged:Fire(info and info.Name or nil)
+		if not info then
+			self.smoothPos = nil
+			self.indicator.Visible = false
+		end
+	end
+
+	function AimDemo:_step()
+		local cam = workspace.CurrentCamera
+		if not cam then
+			return
+		end
+		local cfg = self.cfg
+
+		-- Mantém o filtro do raycast com o personagem atual.
+		local character = Players.LocalPlayer.Character
+		if character ~= self.lastCharacter then
+			self.lastCharacter = character
+			self.rayParams.FilterDescendantsInstances = character and { character } or {}
+		end
+
+		-- Círculo de FOV: converte o ângulo do cone em pixels na tela.
+		local viewport = cam.ViewportSize
+		local halfFov = math.rad(math.clamp(cfg.FOV, 1, 170)) / 2
+		local vHalf = math.rad(cam.FieldOfView) / 2
+		local radius = math.min(math.tan(halfFov) / math.tan(vHalf) * (viewport.Y / 2), viewport.Magnitude)
+		self.circle.Size = UDim2.fromOffset(radius * 2, radius * 2)
+		self.circle.Visible = cfg.ShowFOVCircle
+
+		-- Seleção: alvo com maior cosseno (mais perto do centro) dentro do cone.
+		local camCFrame = cam.CFrame
+		local camPos = camCFrame.Position
+		local look = camCFrame.LookVector
+		local cosLimit = math.cos(halfFov)
+
+		local best, bestCos = nil, -1
+		for _, info in pairs(self.targets:Infos()) do
+			local root = info.Root
+			if root.Parent then
+				local offset = root.Position - camPos
+				local dist = offset.Magnitude
+				if dist > 0.1 and dist <= cfg.MaxDistance then
+					local c = look:Dot(offset) / dist
+					if c >= cosLimit and c > bestCos then
+						if not cfg.RequireLineOfSight or self:_hasLineOfSight(camPos, info) then
+							best, bestCos = info, c
+						end
+					end
+				end
+			end
+		end
+
+		-- Indicador.
+		if best then
+			local part = best.Head or best.Root
+			local sp = cam:WorldToViewportPoint(part.Position)
+			if sp.Z > 0 then
+				local target = Vector2.new(sp.X, sp.Y)
+				self.smoothPos = self.smoothPos and self.smoothPos:Lerp(target, 0.45) or target
+				self.indicator.Position = UDim2.fromOffset(self.smoothPos.X, self.smoothPos.Y)
+				self.indicator.Visible = true
+				local studs = math.floor((best.Root.Position - camPos).Magnitude + 0.5)
+				self.label.Text = string.format("%s  [%d studs]", best.Name, studs)
+				self:_setCurrent(best)
+				return
+			end
+		end
+		self:_setCurrent(nil)
+	end
+
+	-- Liga/desliga a demonstração.
+	function AimDemo:SetEnabled(enabled: boolean)
+		enabled = enabled and true or false
+		self.cfg.Enabled = enabled
+		if enabled == self.running then
+			return
+		end
+		self.running = enabled
+
+		if enabled then
+			self.accum = math.huge
+			self.pulse:Play()
+			self.runMaid:Give(RunService.Heartbeat:Connect(function(dt)
+				self.accum += dt
+				if self.accum >= 1 / math.max(self.cfg.UpdateRate, 1) then
+					self.accum = 0
+					self:_step()
+				end
+			end))
+		else
+			self.runMaid:Clean()
+			self.pulse:Cancel()
+			self.circle.Visible = false
+			self.indicator.Visible = false
+			self:_setCurrent(nil)
+		end
+	end
+
+	function AimDemo:GetCurrentTargetModel()
+		return self.currentModel
+	end
+
+	function AimDemo:Destroy()
+		self:SetEnabled(false)
+		self.maid:Clean()
+	end
+
+	return AimDemo
+end)()
+
+
+----------------------------------------------------------------------
+-- [7] Components
+----------------------------------------------------------------------
+local Components = (function()
+	--[[
+		Components.lua
+		Componentes reutilizáveis da interface: Section, Label, Toggle, Slider, Button.
+		Todos recebem o "parent" (página com UIListLayout) e organizam-se sozinhos
+		pela ordem de criação.
+
+		Components.Maid: defina antes de criar componentes para que as conexões
+		globais (ex.: arrastar slider) sejam limpas ao fechar a janela.
+	]]
+
+	local TweenService = game:GetService("TweenService")
+	local UserInputService = game:GetService("UserInputService")
+
+
+	local Components = {}
+	Components.Maid = nil
+
+	-- Contador de LayoutOrder por pai (garante a ordem de criação).
+	local orderCounters = setmetatable({}, { __mode = "k" })
+	local function nextOrder(parent: Instance): number
+		local n = (orderCounters[parent] or 0) + 1
+		orderCounters[parent] = n
+		return n
+	end
+
+	local function keep(connection)
+		if Components.Maid then
+			Components.Maid:Give(connection)
+		end
+		return connection
+	end
+
+	local function make(class: string, props, parent)
+		local inst = Instance.new(class)
+		for k, v in pairs(props) do
+			inst[k] = v
+		end
+		inst.Parent = parent
+		return inst
+	end
+
+	local function tween(inst: Instance, info: TweenInfo, goal)
+		TweenService:Create(inst, info, goal):Play()
+	end
+
+	-- Linha base (painel com borda arredondada).
+	local function newRow(parent: Instance, height: number)
+		local row = make("Frame", {
+			Size = UDim2.new(1, -6, 0, height),
+			BackgroundColor3 = Theme.Panel,
+			BorderSizePixel = 0,
+			LayoutOrder = nextOrder(parent),
+		}, nil)
+		make("UICorner", { CornerRadius = Theme.Corner }, row)
+		make("UIStroke", { Color = Theme.Stroke, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, row)
+		row.Parent = parent
+		return row
+	end
+
+	local function isPointer(input: InputObject): boolean
+		return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+	end
+
+	-- Título de seção (texto vermelho com estrela).
+	function Components.Section(parent: Instance, text: string)
+		return make("TextLabel", {
+			Size = UDim2.new(1, -6, 0, 24),
+			BackgroundTransparency = 1,
+			Font = Theme.BoldFont,
+			Text = "★  " .. text,
+			TextColor3 = Theme.Accent,
+			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			LayoutOrder = nextOrder(parent),
+		}, parent)
+	end
+
+	-- Texto informativo (quebra de linha automática). Retorna o TextLabel.
+	function Components.Label(parent: Instance, text: string)
+		local label = make("TextLabel", {
+			Size = UDim2.new(1, -6, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			Font = Theme.BodyFont,
+			Text = text,
+			TextColor3 = Theme.TextDim,
+			TextSize = 13,
+			TextWrapped = true,
+			RichText = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			LayoutOrder = nextOrder(parent),
+		}, parent)
+		make("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, label)
+		return label
+	end
+
+	-- Interruptor liga/desliga. callback(estado: boolean)
+	function Components.Toggle(parent: Instance, text: string, default: boolean, callback)
+		local row = newRow(parent, 38)
+		make("TextLabel", {
+			BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(12, 0),
+			Size = UDim2.new(1, -70, 1, 0),
+			Font = Theme.BodyFont,
+			Text = text,
+			TextColor3 = Theme.Text,
+			TextSize = 14,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+
+		local track = make("Frame", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -12, 0.5, 0),
+			Size = UDim2.fromOffset(42, 22),
+			BackgroundColor3 = Theme.Stroke,
+			BorderSizePixel = 0,
+		}, row)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, track)
+
+		local knob = make("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 3, 0.5, 0),
+			Size = UDim2.fromOffset(16, 16),
+			BackgroundColor3 = Theme.Text,
+			BorderSizePixel = 0,
+		}, track)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+
+		local button = make("TextButton", {
+			BackgroundTransparency = 1,
+			Size = UDim2.fromScale(1, 1),
+			Text = "",
+			ZIndex = 2,
+		}, row)
+
+		local state = default and true or false
+		local function render(animate: boolean)
+			local pos = state and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+			local color = state and Theme.Accent or Theme.Stroke
+			if animate then
+				tween(knob, Theme.TweenFast, { Position = pos })
+				tween(track, Theme.TweenFast, { BackgroundColor3 = color })
+			else
+				knob.Position = pos
+				track.BackgroundColor3 = color
+			end
+		end
+		render(false)
+
+		keep(button.MouseButton1Click:Connect(function()
+			state = not state
+			render(true)
+			if callback then
+				callback(state)
+			end
+		end))
+
+		return {
+			Set = function(value: boolean)
+				state = value and true or false
+				render(true)
+			end,
+			Get = function()
+				return state
+			end,
+		}
+	end
+
+	-- Slider numérico. callback(valor). formatter(valor) -> texto exibido.
+	function Components.Slider(parent: Instance, text: string, min: number, max: number, default: number, step: number, callback, formatter)
+		local row = newRow(parent, 56)
+		formatter = formatter or tostring
+
+		make("TextLabel", {
+			BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(12, 6),
+			Size = UDim2.new(1, -100, 0, 18),
+			Font = Theme.BodyFont,
+			Text = text,
+			TextColor3 = Theme.Text,
+			TextSize = 14,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, row)
+		local valueLabel = make("TextLabel", {
+			AnchorPoint = Vector2.new(1, 0),
+			BackgroundTransparency = 1,
+			Position = UDim2.new(1, -12, 0, 6),
+			Size = UDim2.fromOffset(80, 18),
+			Font = Theme.BoldFont,
+			Text = "",
+			TextColor3 = Theme.Accent,
+			TextSize = 14,
+			TextXAlignment = Enum.TextXAlignment.Right,
+		}, row)
+
+		local bar = make("Frame", {
+			Position = UDim2.new(0, 12, 0, 38),
+			Size = UDim2.new(1, -24, 0, 6),
+			BackgroundColor3 = Theme.Stroke,
+			BorderSizePixel = 0,
+		}, row)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, bar)
+		local fill = make("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = Theme.Accent, BorderSizePixel = 0 }, bar)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+		local knob = make("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0, 0.5),
+			Size = UDim2.fromOffset(14, 14),
+			BackgroundColor3 = Theme.Text,
+			BorderSizePixel = 0,
+		}, bar)
+		make("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+
+		-- Área de clique ampliada.
+		local hit = make("TextButton", {
+			BackgroundTransparency = 1,
+			Position = UDim2.fromOffset(6, 26),
+			Size = UDim2.new(1, -12, 0, 28),
+			Text = "",
+			ZIndex = 2,
+		}, row)
+
+		local value: number? = nil
+		local function setValue(v: number, fire: boolean)
+			v = math.clamp(math.floor((v - min) / step + 0.5) * step + min, min, max)
+			if v == value then
+				return
+			end
+			value = v
+			local ratio = (v - min) / (max - min)
+			fill.Size = UDim2.fromScale(ratio, 1)
+			knob.Position = UDim2.fromScale(ratio, 0.5)
+			valueLabel.Text = formatter(v)
+			if fire and callback then
+				callback(v)
+			end
+		end
+		local function fromX(x: number)
+			local ratio = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+			setValue(min + ratio * (max - min), true)
+		end
+		setValue(default, false)
+
+		local dragging = false
+		keep(hit.InputBegan:Connect(function(input)
+			if isPointer(input) then
+				dragging = true
+				fromX(input.Position.X)
+			end
+		end))
+		keep(UserInputService.InputEnded:Connect(function(input)
+			if isPointer(input) then
+				dragging = false
+			end
+		end))
+		keep(UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				fromX(input.Position.X)
+			end
+		end))
+
+		return {
+			Set = function(v: number)
+				setValue(v, false)
+			end,
+		}
+	end
+
+	-- Botão de ação. callback()
+	function Components.Button(parent: Instance, text: string, callback)
+		local button = make("TextButton", {
+			Size = UDim2.new(1, -6, 0, 36),
+			BackgroundColor3 = Theme.AccentDark,
+			AutoButtonColor = false,
+			BorderSizePixel = 0,
+			Font = Theme.BoldFont,
+			Text = text,
+			TextColor3 = Theme.Text,
+			TextSize = 14,
+			LayoutOrder = nextOrder(parent),
+		}, nil)
+		make("UICorner", { CornerRadius = Theme.Corner }, button)
+		make("UIStroke", { Color = Theme.Accent, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, button)
+		button.Parent = parent
+
+		keep(button.MouseEnter:Connect(function()
+			tween(button, Theme.TweenFast, { BackgroundColor3 = Theme.Accent })
+		end))
+		keep(button.MouseLeave:Connect(function()
+			tween(button, Theme.TweenFast, { BackgroundColor3 = Theme.AccentDark })
+		end))
+		keep(button.MouseButton1Click:Connect(function()
+			if callback then
+				callback()
+			end
+		end))
+		return button
+	end
+
+	return Components
+end)()
+
+
+----------------------------------------------------------------------
+-- [8] UI
+----------------------------------------------------------------------
+local UI = (function()
+	--[[
+		UI.lua
+		Janela principal do COYOTE MODS: cabeçalho temático, arrastável, botões de
+		minimizar/fechar, abas laterais e animações suaves (abrir/fechar/minimizar).
+
+		Uso:
+		    local ui = UI.new(Config)
+		    local page = ui:AddTab("ESP")      -- devolve a página (ScrollingFrame)
+		    Components.Toggle(page, "Ativar", false, function(v) ... end)
+		    ui.OnClosed = function() ... end   -- chamado após fechar (limpeza)
+	]]
+
+	local Players = game:GetService("Players")
+	local TweenService = game:GetService("TweenService")
+	local UserInputService = game:GetService("UserInputService")
+
+
+	local UI = {}
+	UI.__index = UI
+
+	local HEADER_H = 54
+	local WINDOW_W, WINDOW_H = 580, 390
+
+	local function make(class: string, props, parent)
+		local inst = Instance.new(class)
+		for k, v in pairs(props) do
+			inst[k] = v
+		end
+		inst.Parent = parent
+		return inst
+	end
+
+	local function corner(inst: Instance, radius: UDim?)
+		return make("UICorner", { CornerRadius = radius or Theme.Corner }, inst)
+	end
+
+	local function isPointer(input: InputObject): boolean
+		return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+	end
+
+	function UI.new(config)
+		local self = setmetatable({}, UI)
+		self.config = config
+		self.maid = Maid.new()
+		self.Maid = self.maid
+		self.Visible = true
+		self.Minimized = false
+		self.OnClosed = nil
+		self.tabs = {}
+		self.activeTab = nil
+		self._token = 0 -- evita corridas entre animações
+
+		-- Conexões globais dos componentes serão limpas junto com a janela.
+		Components.Maid = self.maid
+
+		----------------------------------------------------------------------
+		-- ScreenGui + janela (CanvasGroup permite fade de tudo de uma vez)
+		----------------------------------------------------------------------
+		local gui = make("ScreenGui", {
+			Name = "CoyoteModsUI",
+			ResetOnSpawn = false,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+			DisplayOrder = 100,
+		}, nil)
+		gui.Parent = Players.LocalPlayer:WaitForChild("PlayerGui")
+		self.gui = self.maid:Give(gui)
+
+		local window = make("CanvasGroup", {
+			Name = "Window",
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromScale(0.5, 0.5),
+			Size = UDim2.fromOffset(WINDOW_W, WINDOW_H),
+			BackgroundColor3 = Theme.Background,
+			BorderSizePixel = 0,
+			GroupTransparency = 1, -- começa invisível (animação de abertura)
+			Active = true,
+		}, gui)
+		corner(window, UDim.new(0, 10))
+		make("UIStroke", { Color = Theme.AccentDark, Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, window)
+		self.window = window
+		self.pop = make("UIScale", { Scale = 0.88 }, window)
+
+		----------------------------------------------------------------------
+		-- Cabeçalho
+		----------------------------------------------------------------------
+		local header = make("Frame", {
+			Name = "Header",
+			Size = UDim2.new(1, 0, 0, HEADER_H),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BorderSizePixel = 0,
+		}, window)
+		make("UIGradient", {
+			Color = ColorSequence.new(Color3.fromRGB(44, 26, 26), Theme.Header),
+			Rotation = 90,
+		}, header)
+		make("Frame", {
+			Name = "AccentLine",
+			Position = UDim2.fromOffset(0, HEADER_H),
+			Size = UDim2.new(1, 0, 0, 2),
+			BackgroundColor3 = Theme.Accent,
+			BorderSizePixel = 0,
+		}, window)
+
+		-- Logo (imagem opcional ou estrela de xerife).
+		if config.LogoImage and config.LogoImage ~= "" then
+			make("ImageLabel", {
+				Image = config.LogoImage,
+				BackgroundTransparency = 1,
+				Position = UDim2.fromOffset(10, 7),
+				Size = UDim2.fromOffset(40, 40),
+				ScaleType = Enum.ScaleType.Fit,
+			}, header)
+		else
+			local logo = make("TextLabel", {
+				Position = UDim2.fromOffset(12, 7),
+				Size = UDim2.fromOffset(40, 40),
+				BackgroundColor3 = Theme.Accent,
+				Font = Theme.BoldFont,
+				Text = "★",
+				TextColor3 = Theme.Text,
+				TextSize = 24,
+			}, header)
+			corner(logo, UDim.new(1, 0))
+			make("UIStroke", { Color = Theme.Text, Thickness = 1.5, Transparency = 0.5 }, logo)
+		end
+
+		make("TextLabel", {
+			Name = "Title",
+			Position = UDim2.fromOffset(62, 6),
+			Size = UDim2.fromOffset(300, 28),
+			BackgroundTransparency = 1,
+			Font = Theme.TitleFont,
+			RichText = true,
+			Text = '<font color="rgb(200,32,32)">COYOTE</font> MODS',
+			TextColor3 = Theme.Text,
+			TextSize = 26,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, header)
+		make("TextLabel", {
+			Name = "Subtitle",
+			Position = UDim2.fromOffset(63, 33),
+			Size = UDim2.fromOffset(300, 16),
+			BackgroundTransparency = 1,
+			Font = Theme.BodyFont,
+			Text = config.Subtitle,
+			TextColor3 = Theme.TextDim,
+			TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, header)
+
+		-- Área de arraste (não cobre os botões da direita).
+		local dragArea = make("Frame", {
+			Name = "DragArea",
+			Size = UDim2.new(1, -96, 1, 0),
+			BackgroundTransparency = 1,
+			Active = true,
+			ZIndex = 0,
+		}, header)
+
+		local function headerButton(name: string, text: string, xOffset: number, hoverColor: Color3)
+			local b = make("TextButton", {
+				Name = name,
+				AnchorPoint = Vector2.new(1, 0.5),
+				Position = UDim2.new(1, xOffset, 0.5, 0),
+				Size = UDim2.fromOffset(30, 30),
+				BackgroundColor3 = Theme.Panel,
+				AutoButtonColor = false,
+				BorderSizePixel = 0,
+				Font = Theme.BoldFont,
+				Text = text,
+				TextColor3 = Theme.Text,
+				TextSize = 16,
+			}, header)
+			corner(b)
+			self.maid:Give(b.MouseEnter:Connect(function()
+				TweenService:Create(b, Theme.TweenFast, { BackgroundColor3 = hoverColor }):Play()
+			end))
+			self.maid:Give(b.MouseLeave:Connect(function()
+				TweenService:Create(b, Theme.TweenFast, { BackgroundColor3 = Theme.Panel }):Play()
+			end))
+			return b
+		end
+		local minimizeButton = headerButton("Minimize", "—", -46, Theme.PanelHover)
+		local closeButton = headerButton("Close", "X", -10, Theme.Accent)
+
+		----------------------------------------------------------------------
+		-- Corpo: barra lateral de abas + conteúdo
+		----------------------------------------------------------------------
+		local body = make("Frame", {
+			Name = "Body",
+			Position = UDim2.fromOffset(0, HEADER_H + 2),
+			Size = UDim2.new(1, 0, 1, -(HEADER_H + 2)),
+			BackgroundTransparency = 1,
+		}, window)
+		self.body = body
+
+		local sidebar = make("Frame", {
+			Name = "Sidebar",
+			Size = UDim2.new(0, 140, 1, 0),
+			BackgroundColor3 = Theme.Sidebar,
+			BorderSizePixel = 0,
+		}, body)
+
+		self.tabList = make("Frame", {
+			Name = "TabList",
+			Size = UDim2.new(1, 0, 1, -56),
+			BackgroundTransparency = 1,
+		}, sidebar)
+		make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, self.tabList)
+		make("UIPadding", {
+			PaddingTop = UDim.new(0, 10),
+			PaddingLeft = UDim.new(0, 8),
+			PaddingRight = UDim.new(0, 8),
+		}, self.tabList)
+
+		make("TextLabel", {
+			Name = "Footer",
+			AnchorPoint = Vector2.new(0, 1),
+			Position = UDim2.new(0, 0, 1, -8),
+			Size = UDim2.new(1, 0, 0, 40),
+			BackgroundTransparency = 1,
+			Font = Theme.TitleFont,
+			Text = "★ CAÇADORES DE ★\nRECOMPENSA",
+			TextColor3 = Theme.TextDim,
+			TextSize = 13,
+		}, sidebar)
+
+		make("Frame", {
+			Name = "Divider",
+			Position = UDim2.new(0, 140, 0, 0),
+			Size = UDim2.new(0, 1, 1, 0),
+			BackgroundColor3 = Theme.Stroke,
+			BorderSizePixel = 0,
+		}, body)
+
+		self.content = make("Frame", {
+			Name = "Content",
+			Position = UDim2.fromOffset(141, 0),
+			Size = UDim2.new(1, -141, 1, 0),
+			BackgroundTransparency = 1,
+		}, body)
+
+		----------------------------------------------------------------------
+		-- Arrastar a janela pelo cabeçalho
+		----------------------------------------------------------------------
+		local dragging, dragStart, startPos = false, Vector3.zero, window.Position
+		self.maid:Give(dragArea.InputBegan:Connect(function(input)
+			if isPointer(input) then
+				dragging = true
+				dragStart = input.Position
+				startPos = window.Position
+			end
+		end))
+		self.maid:Give(UserInputService.InputEnded:Connect(function(input)
+			if isPointer(input) then
+				dragging = false
+			end
+		end))
+		self.maid:Give(UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - dragStart
+				window.Position = UDim2.new(
+					startPos.X.Scale, startPos.X.Offset + delta.X,
+					startPos.Y.Scale, startPos.Y.Offset + delta.Y
+				)
+			end
+		end))
+
+		----------------------------------------------------------------------
+		-- Botões e atalho de teclado
+		----------------------------------------------------------------------
+		self.maid:Give(minimizeButton.MouseButton1Click:Connect(function()
+			self:SetMinimized(not self.Minimized)
+		end))
+		self.maid:Give(closeButton.MouseButton1Click:Connect(function()
+			self:Close()
+		end))
+		self.maid:Give(UserInputService.InputBegan:Connect(function(input, processed)
+			if not processed and input.KeyCode == config.ToggleKey then
+				self:SetVisible(not self.Visible)
+			end
+		end))
+
+		-- Animação de abertura.
+		TweenService:Create(window, Theme.TweenMed, { GroupTransparency = 0 }):Play()
+		TweenService:Create(self.pop, Theme.TweenPop, { Scale = 1 }):Play()
+
+		return self
+	end
+
+	-- Adiciona uma aba e devolve a página (ScrollingFrame) para receber componentes.
+	function UI:AddTab(name: string)
+		local button = make("TextButton", {
+			Name = "Tab_" .. name,
+			Size = UDim2.new(1, 0, 0, 34),
+			BackgroundColor3 = Theme.Panel,
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			BorderSizePixel = 0,
+			Text = "",
+			LayoutOrder = #self.tabs + 1,
+		}, self.tabList)
+		corner(button)
+
+		local bar = make("Frame", {
+			Size = UDim2.new(0, 3, 0.6, 0),
+			Position = UDim2.fromScale(0, 0.2),
+			BackgroundColor3 = Theme.Accent,
+			BorderSizePixel = 0,
+			Visible = false,
+		}, button)
+		corner(bar, UDim.new(1, 0))
+
+		local label = make("TextLabel", {
+			Position = UDim2.fromOffset(14, 0),
+			Size = UDim2.new(1, -14, 1, 0),
+			BackgroundTransparency = 1,
+			Font = Theme.BoldFont,
+			Text = name,
+			TextColor3 = Theme.TextDim,
+			TextSize = 13,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, button)
+
+		local page = make("ScrollingFrame", {
+			Name = "Page_" .. name,
+			Size = UDim2.fromScale(1, 1),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			ScrollBarThickness = 4,
+			ScrollBarImageColor3 = Theme.Accent,
+			AutomaticCanvasSize = Enum.AutomaticSize.Y,
+			CanvasSize = UDim2.new(),
+			Visible = false,
+		}, self.content)
+		make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+		make("UIPadding", {
+			PaddingTop = UDim.new(0, 10),
+			PaddingBottom = UDim.new(0, 10),
+			PaddingLeft = UDim.new(0, 10),
+			PaddingRight = UDim.new(0, 10),
+		}, page)
+
+		local tab = { Button = button, Bar = bar, Label = label, Page = page }
+		table.insert(self.tabs, tab)
+
+		self.maid:Give(button.MouseButton1Click:Connect(function()
+			self:SelectTab(tab)
+		end))
+		self.maid:Give(button.MouseEnter:Connect(function()
+			if self.activeTab ~= tab then
+				TweenService:Create(button, Theme.TweenFast, { BackgroundTransparency = 0.6 }):Play()
+			end
+		end))
+		self.maid:Give(button.MouseLeave:Connect(function()
+			if self.activeTab ~= tab then
+				TweenService:Create(button, Theme.TweenFast, { BackgroundTransparency = 1 }):Play()
+			end
+		end))
+
+		if not self.activeTab then
+			self:SelectTab(tab)
+		end
+		return page
+	end
+
+	function UI:SelectTab(selected)
+		self.activeTab = selected
+		for _, tab in ipairs(self.tabs) do
+			local on = tab == selected
+			tab.Page.Visible = on
+			tab.Bar.Visible = on
+			tab.Label.TextColor3 = on and Theme.Text or Theme.TextDim
+			TweenService:Create(tab.Button, Theme.TweenFast, { BackgroundTransparency = on and 0 or 1 }):Play()
+		end
+	end
+
+	-- Minimiza (só o cabeçalho fica) ou restaura a janela.
+	function UI:SetMinimized(minimized: boolean)
+		self.Minimized = minimized
+		self._token += 1
+		local token = self._token
+
+		if minimized then
+			TweenService:Create(self.window, Theme.TweenMed, { Size = UDim2.fromOffset(WINDOW_W, HEADER_H + 2) }):Play()
+			task.delay(Theme.TweenMed.Time, function()
+				if self._token == token and self.body.Parent then
+					self.body.Visible = false
+				end
+			end)
+		else
+			self.body.Visible = true
+			TweenService:Create(self.window, Theme.TweenMed, { Size = UDim2.fromOffset(WINDOW_W, WINDOW_H) }):Play()
+		end
+	end
+
+	-- Mostra/oculta a janela com fade + escala.
+	function UI:SetVisible(visible: boolean)
+		self.Visible = visible
+		self._token += 1
+		local token = self._token
+
+		if visible then
+			self.gui.Enabled = true
+			TweenService:Create(self.window, Theme.TweenMed, { GroupTransparency = 0 }):Play()
+			TweenService:Create(self.pop, Theme.TweenPop, { Scale = 1 }):Play()
+		else
+			TweenService:Create(self.window, Theme.TweenFast, { GroupTransparency = 1 }):Play()
+			TweenService:Create(self.pop, Theme.TweenFast, { Scale = 0.9 }):Play()
+			task.delay(Theme.TweenFast.Time, function()
+				if self._token == token and not self.Visible and self.gui.Parent then
+					self.gui.Enabled = false
+				end
+			end)
+		end
+	end
+
+	-- Fecha com animação, destrói a UI e avisa via OnClosed (para limpeza geral).
+	function UI:Close()
+		self.Visible = false
+		TweenService:Create(self.window, Theme.TweenFast, { GroupTransparency = 1 }):Play()
+		TweenService:Create(self.pop, Theme.TweenFast, { Scale = 0.85 }):Play()
+		task.delay(Theme.TweenFast.Time + 0.05, function()
+			local callback = self.OnClosed
+			self:Destroy()
+			if callback then
+				callback()
+			end
+		end)
+	end
+
+	function UI:Destroy()
+		self.maid:Clean()
+	end
+
+	return UI
+end)()
+
+
+----------------------------------------------------------------------
+-- [9] Main
+----------------------------------------------------------------------
+
+local RunService = game:GetService("RunService")
+
+
+-- Trava de segurança: fora do Studio o sistema não inicia.
+if Config.StudioOnly and not RunService:IsStudio() then
+	warn("[COYOTE MODS] Ambiente de testes: disponível apenas no Roblox Studio.")
+	return
+end
+
+
+----------------------------------------------------------------------
+-- Instancia os sistemas
+----------------------------------------------------------------------
+local targets = TestTargets.new(Config)
+local esp = ESP.new(Config, targets)
+local aim = AimDemo.new(Config, targets)
+local ui = UI.new(Config)
+
+-- Ao fechar a janela, tudo é desligado e destruído.
+ui.OnClosed = function()
+	aim:Destroy()
+	esp:Destroy()
+	targets:Destroy()
+end
+
+----------------------------------------------------------------------
+-- Aba ESP
+----------------------------------------------------------------------
+do
+	local page = ui:AddTab("ESP")
+	local cfg = Config.ESP
+
+	Components.Section(page, "VISUALIZAÇÃO DE ALVOS DE TESTE")
+	Components.Toggle(page, "Ativar ESP", cfg.Enabled, function(v)
+		esp:SetEnabled(v)
+	end)
+	Components.Toggle(page, "Caixas ao redor", cfg.ShowBox, function(v)
+		cfg.ShowBox = v
+	end)
+	Components.Toggle(page, "Mostrar nome", cfg.ShowName, function(v)
+		cfg.ShowName = v
+	end)
+	Components.Toggle(page, "Mostrar distância", cfg.ShowDistance, function(v)
+		cfg.ShowDistance = v
+	end)
+	Components.Slider(page, "Distância máxima", 50, 1000, cfg.MaxDistance, 10, function(v)
+		cfg.MaxDistance = v
+	end, function(v)
+		return v .. " studs"
+	end)
+	Components.Label(
+		page,
+		'Cores: <font color="rgb(255,170,50)">NPC</font> • <font color="rgb(80,200,255)">Jogador de teste</font>'
+	)
+end
+
+----------------------------------------------------------------------
+-- Aba MIRA (demonstração)
+----------------------------------------------------------------------
+do
+	local page = ui:AddTab("MIRA")
+	local cfg = Config.Aim
+
+	Components.Section(page, "DEMONSTRAÇÃO DE SELEÇÃO DE ALVO")
+	Components.Toggle(page, "Ativar demonstração", cfg.Enabled, function(v)
+		aim:SetEnabled(v)
+	end)
+	Components.Toggle(page, "Mostrar círculo de FOV", cfg.ShowFOVCircle, function(v)
+		cfg.ShowFOVCircle = v
+	end)
+	Components.Toggle(page, "Exigir linha de visão", cfg.RequireLineOfSight, function(v)
+		cfg.RequireLineOfSight = v
+	end)
+	Components.Slider(page, "FOV (campo de visão)", 5, 90, cfg.FOV, 1, function(v)
+		cfg.FOV = v
+	end, function(v)
+		return v .. "°"
+	end)
+	Components.Slider(page, "Distância máxima", 50, 600, cfg.MaxDistance, 10, function(v)
+		cfg.MaxDistance = v
+	end, function(v)
+		return v .. " studs"
+	end)
+
+	local status = Components.Label(page, "Alvo atual: —")
+	ui.Maid:Give(aim.TargetChanged.Event:Connect(function(name)
+		status.Text = name and ("Alvo atual: <b>" .. name .. "</b>") or "Alvo atual: —"
+	end))
+
+	Components.Label(page, "Apenas indicador visual: a câmera e o mouse nunca são alterados.")
+end
+
+----------------------------------------------------------------------
+-- Aba TESTES (criar/remover alvos)
+----------------------------------------------------------------------
+do
+	local page = ui:AddTab("TESTES")
+
+	Components.Section(page, "ALVOS DE TESTE")
+	local count = Components.Label(page, "Alvos registrados: 0")
+	local function refreshCount()
+		count.Text = "Alvos registrados: <b>" .. targets:Count() .. "</b>"
+	end
+	ui.Maid:Give(targets.Added.Event:Connect(refreshCount))
+	ui.Maid:Give(targets.Removed.Event:Connect(refreshCount))
+	refreshCount()
+
+	Components.Button(page, "Spawnar 3 NPCs", function()
+		targets:SpawnDummies("NPC", 3)
+	end)
+	Components.Button(page, "Spawnar 3 Jogadores de teste", function()
+		targets:SpawnDummies("TestPlayer", 3)
+	end)
+	Components.Button(page, "Remover alvos spawnados", function()
+		targets:ClearSpawned()
+	end)
+	Components.Label(
+		page,
+		"Para usar seus próprios bonecos, adicione a tag <b>" .. Config.TargetTag
+			.. "</b> ao Model (ele precisa de uma HumanoidRootPart). "
+			.. "Atributos opcionais: TargetType (NPC / TestPlayer) e DisplayName."
+	)
+end
+
+----------------------------------------------------------------------
+-- Aba SOBRE
+----------------------------------------------------------------------
+do
+	local page = ui:AddTab("SOBRE")
+	Components.Section(page, Config.Name .. " — " .. string.upper(Config.Subtitle))
+	Components.Label(
+		page,
+		"Ferramenta de testes para desenvolvedores. Funciona somente no Roblox Studio e "
+			.. "apenas sobre alvos de teste marcados com tag. Personagens de jogadores reais "
+			.. "são ignorados e a demonstração de mira nunca controla a câmera."
+	)
+	Components.Label(page, "Atalho para mostrar/ocultar: <b>" .. Config.ToggleKey.Name .. "</b>")
+	Components.Label(page, "★ Caçadores de Recompensa ★")
+end
+
